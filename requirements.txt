@@ -7,4 +7,4 @@ numpy
 google-genai
 torch>=2.2
 transformers>=4.50.3,<5.0
-sentencepiece>=0.2
+sentencepiece>=0.2\nboto3\n
