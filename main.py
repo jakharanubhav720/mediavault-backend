@@ -195,18 +195,13 @@ def storage_usage():
     video_bytes = 0
     photo_count = 0
     video_count = 0
-    for path in UPLOAD_DIR.iterdir():
-        if not path.is_file():
-            continue
-        try:
-            size = path.stat().st_size
-        except OSError:
-            continue
-        if path.suffix.lower() in IMAGE_EXTENSIONS:
-            photo_bytes += size
+    # Report the whole collection, including objects stored remotely in B2.
+    for row in read_media_rows():
+        if row["media_type"] == "Image":
+            photo_bytes += row["size_bytes"]
             photo_count += 1
-        elif path.suffix.lower() in ALLOWED_EXTENSIONS - IMAGE_EXTENSIONS:
-            video_bytes += size
+        elif row["media_type"] == "Video":
+            video_bytes += row["size_bytes"]
             video_count += 1
 
     database_bytes = 0
