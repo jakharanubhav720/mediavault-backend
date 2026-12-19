@@ -96,3 +96,23 @@ Restart the frontend development server after changing this variable.
 ## Deployment note
 
 The local model requires substantially more memory than a small free-tier web instance. Use a machine with sufficient RAM for this backend configuration.
+
+## Backblaze B2 object storage
+
+MediaVault can store new image and video originals in a private Backblaze B2 bucket through its S3-compatible API. Existing local media rows remain readable; the additive SQLite migration marks those rows as local. SigLIP 2 embeddings, AI tags, and SHA-256/dHash fingerprints remain in SQLite.
+
+1. Create a **private** B2 bucket and an application key restricted to that bucket with read, write, and delete access.
+2. Copy the bucket's S3 endpoint and region from the Backblaze console.
+3. Install dependencies with `pip install -r requirements.txt`.
+4. Copy `.env.example` to `.env` and set:
+   - `STORAGE_BACKEND=b2`
+   - `B2_BUCKET_NAME`
+   - `B2_ENDPOINT_URL=https://s3.<region>.backblazeb2.com`
+   - `B2_REGION`
+   - `B2_KEY_ID`
+   - `B2_APPLICATION_KEY`
+5. Restart FastAPI. Check `GET /health`; `cloud_storage` should report `connected`.
+
+Keep `.env` private and never commit real B2 credentials. B2-backed files are served through short-lived pre-signed download URLs. Reindexing and duplicate scans temporarily download objects for local AI processing and remove those temporary copies afterward. The API currently enforces the existing `MAX_FILE_MB` upload limit.
+
+Set `STORAGE_BACKEND=local` to retain the original local-storage behavior.
