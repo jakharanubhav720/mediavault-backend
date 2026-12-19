@@ -1,15 +1,25 @@
 import json
 import os
 import uuid
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from database import DB_PATH, get_connection, init_db
+from cloud_storage import (
+    check_connection as check_b2_connection,
+    delete_file as delete_b2_file,
+    download_file as download_b2_file,
+    generate_download_url,
+    upload_file_path as upload_b2_file,
+)
 
 load_dotenv()
 
