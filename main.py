@@ -47,12 +47,51 @@ def startup():
 def public_item(row):
     item = dict(row)
     item.pop("embedding", None)
+    item.pop("object_key", None)
     try:
         item["tags"] = json.loads(item.get("tags") or "[]")
     except (TypeError, ValueError):
         item["tags"] = []
-    item["url"] = f"/uploads/{item['stored_filename']}"
+    if item.get("storage_backend") == "b2":
+        item["url"] = f"/media/{item['id']}/file"
+    else:
+        item["url"] = f"/uploads/{item['stored_filename']}"
     return item
+
+
+def materialize_media(row):
+    """Return (path, should_delete) for local or B2-backed media."""
+    if row["storage_backend"] == "b2":
+        suffix = Path(row["filename"]).suffix.lower()
+        path = UPLOAD_DIR / f"cache-{uuid.uuid4().hex}{suffix}"
+        download_b2_file(row["object_key"], path)
+        return path, True
+    return UPLOAD_DIR / row["stored_filename"], False
+
+
+def materialize_image_rows(rows):
+    """Create a temporary local view for the existing dHash grouping helper."""
+    temp_dir = tempfile.TemporaryDirectory(prefix="mediavault-duplicates-")
+    local_rows = []
+    root = Path(temp_dir.name)
+    try:
+        for row in rows:
+            if row["media_type"] != "Image":
+                continue
+            source, cleanup = materialize_media(row)
+            destination = root / f"{row['id']}{Path(row['filename']).suffix.lower()}"
+            if source.exists():
+                shutil.copy2(source, destination)
+            if cleanup:
+                source.unlink(missing_ok=True)
+            if destination.exists():
+                item = dict(row)
+                item["stored_filename"] = destination.name
+                local_rows.append(item)
+        return temp_dir, local_rows
+    except Exception:
+        temp_dir.cleanup()
+        raise
 
 
 def read_media_rows():
@@ -66,6 +105,8 @@ def save_upload(file_path: Path, original_name: str, content_type: str, data: by
     tags = []
     sha256 = None
     phash = None
+    object_key = None
+    storage_backend = "local"
 
     try:
         ai_description, record = ai().build_record(file_path, media_type, original_name)
@@ -83,20 +124,34 @@ def save_upload(file_path: Path, original_name: str, content_type: str, data: by
         except Exception as exc:
             print(f"Automatic tagging/fingerprinting skipped: {exc!r}", flush=True)
 
-    with get_connection() as conn:
-        cursor = conn.execute(
-            """INSERT INTO media
-            (filename, stored_filename, media_type, mime_type, size_bytes, description, embedding, tags, sha256, phash)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (original_name, file_path.name, media_type, content_type, len(data),
-             description, embedding, json.dumps(tags), sha256, phash),
-        )
-        row = conn.execute(
-            "SELECT * FROM media WHERE id = ?",
-            (cursor.lastrowid,),
-        ).fetchone()
+    if STORAGE_BACKEND == "b2":
+        object_key = f"media/{uuid.uuid4().hex}{file_path.suffix.lower()}"
+        upload_b2_file(file_path, object_key, content_type)
+        storage_backend = "b2"
 
-    return row
+    try:
+        with get_connection() as conn:
+            cursor = conn.execute(
+                """INSERT INTO media
+                (filename, stored_filename, media_type, mime_type, size_bytes,
+                 description, embedding, tags, sha256, phash, storage_backend, object_key)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (original_name, file_path.name, media_type, content_type, len(data),
+                 description, embedding, json.dumps(tags), sha256, phash,
+                 storage_backend, object_key),
+            )
+            row = conn.execute(
+                "SELECT * FROM media WHERE id = ?",
+                (cursor.lastrowid,),
+            ).fetchone()
+        return row
+    except Exception:
+        if object_key:
+            try:
+                delete_b2_file(object_key)
+            except Exception as cleanup_error:
+                print(f"Cloud rollback failed for {object_key}: {cleanup_error!r}", flush=True)
+        raise
 
 
 @app.get("/")
@@ -177,11 +232,20 @@ def storage_usage():
 @app.get("/health")
 def health():
     helper = ai()
+    cloud_status = "disabled"
+    if STORAGE_BACKEND == "b2":
+        try:
+            check_b2_connection()
+            cloud_status = "connected"
+        except Exception as exc:
+            cloud_status = f"error: {type(exc).__name__}"
     return {
         "status": "ok",
         "image_model": helper.current_image_model(),
         "text_search": helper.current_text_model(),
         "embedding_backend": "local_siglip2",
+        "storage_backend": STORAGE_BACKEND,
+        "cloud_storage": cloud_status,
     }
 
 
@@ -209,7 +273,9 @@ async def upload_media(file: UploadFile = File(...)):
         row = save_upload(path, original_name, content_type, data, media_type)
     except Exception as exc:
         path.unlink(missing_ok=True)
-        raise HTTPException(500, f"Could not save media metadata: {type(exc).__name__}")
+        raise HTTPException(500, f"Could not save media: {type(exc).__name__}")
+    if row["storage_backend"] == "b2":
+        path.unlink(missing_ok=True)
     return public_item(row)
 
 
@@ -221,10 +287,11 @@ def list_media(
     # Remove stale database entries whose uploaded files no longer exist.
     # This prevents broken image/video cards from returning after a refresh.
     with get_connection() as conn:
-        stale_rows = conn.execute("SELECT id, stored_filename FROM media").fetchall()
+        stale_rows = conn.execute("SELECT id, stored_filename, storage_backend FROM media").fetchall()
         stale_ids = [
             row["id"] for row in stale_rows
-            if not (UPLOAD_DIR / row["stored_filename"]).is_file()
+            if row["storage_backend"] != "b2"
+            and not (UPLOAD_DIR / row["stored_filename"]).is_file()
         ]
         if stale_ids:
             conn.executemany("DELETE FROM media WHERE id = ?", [(media_id,) for media_id in stale_ids])
@@ -249,13 +316,13 @@ def reindex_media():
     failures = []
 
     for row in rows:
-        path = UPLOAD_DIR / row["stored_filename"]
-
-        if not path.exists():
-            failures.append(row["id"])
-            continue
-
+        path = None
+        cleanup_path = False
         try:
+            path, cleanup_path = materialize_media(row)
+            if not path.exists():
+                failures.append(row["id"])
+                continue
             description, record = helper.build_record(path, row["media_type"], row["filename"])
             tags = []
             sha256 = phash = None
@@ -272,6 +339,9 @@ def reindex_media():
         except Exception as error:
             print(f"Reindex failed for media {row['id']}: {error!r}", flush=True)
             failures.append(row["id"])
+        finally:
+            if cleanup_path and path:
+                path.unlink(missing_ok=True)
 
     return {"updated": updated, "failed_ids": failures, "model": helper.current_image_model()}
 
@@ -282,27 +352,45 @@ def scan_duplicates():
     from media_features import duplicate_groups, image_fingerprints
     rows = read_media_rows()
     indexed, failed = 0, []
-    for row in rows:
-        if row["media_type"] != "Image":
-            continue
-        try:
-            sha256, phash = image_fingerprints(UPLOAD_DIR / row["stored_filename"])
-            with get_connection() as conn:
-                conn.execute("UPDATE media SET sha256 = ?, phash = ? WHERE id = ?",
-                             (sha256, phash, row["id"]))
-            indexed += 1
-        except Exception as exc:
-            failed.append(row["id"])
-            print(f"Duplicate scan failed for {row['id']}: {exc!r}", flush=True)
-    groups = duplicate_groups(read_media_rows(), UPLOAD_DIR)
-    return {"scanned": indexed, "failed_ids": failed, "group_count": len(groups), "groups": groups}
+    temp_dir = tempfile.TemporaryDirectory(prefix="mediavault-dhash-")
+    temp_root = Path(temp_dir.name)
+    try:
+        materialized = []
+        for row in rows:
+            if row["media_type"] != "Image":
+                continue
+            try:
+                source, cleanup = materialize_media(row)
+                target = temp_root / f"{row['id']}{Path(row['filename']).suffix.lower()}"
+                shutil.copy2(source, target)
+                if cleanup:
+                    source.unlink(missing_ok=True)
+                item = dict(row)
+                item["stored_filename"] = target.name
+                materialized.append(item)
+                sha256, phash = image_fingerprints(target)
+                with get_connection() as conn:
+                    conn.execute("UPDATE media SET sha256 = ?, phash = ? WHERE id = ?",
+                                 (sha256, phash, row["id"]))
+                indexed += 1
+            except Exception as exc:
+                failed.append(row["id"])
+                print(f"Duplicate scan failed for {row['id']}: {exc!r}", flush=True)
+        groups = duplicate_groups(materialized, temp_root)
+        return {"scanned": indexed, "failed_ids": failed, "group_count": len(groups), "groups": groups}
+    finally:
+        temp_dir.cleanup()
 
 
 @app.get("/duplicates")
 def get_duplicates():
     from media_features import duplicate_groups
-    groups = duplicate_groups(read_media_rows(), UPLOAD_DIR)
-    return {"group_count": len(groups), "groups": groups}
+    temp_dir, materialized = materialize_image_rows(read_media_rows())
+    try:
+        groups = duplicate_groups(materialized, temp_dir.name)
+        return {"group_count": len(groups), "groups": groups}
+    finally:
+        temp_dir.cleanup()
 
 
 @app.get("/albums")
@@ -337,6 +425,23 @@ def get_smart_album(slug: str):
     raise HTTPException(404, "Smart album not found. Re-index images to generate AI tags.")
 
 
+@app.get("/media/{media_id}/file")
+def serve_media_file(media_id: int):
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Media not found.")
+    if row["storage_backend"] == "b2":
+        try:
+            return RedirectResponse(generate_download_url(row["object_key"]), status_code=307)
+        except Exception as exc:
+            raise HTTPException(502, f"Cloud download unavailable: {type(exc).__name__}")
+    local_path = UPLOAD_DIR / row["stored_filename"]
+    if not local_path.is_file():
+        raise HTTPException(404, "Local media file not found.")
+    return RedirectResponse(f"/uploads/{row['stored_filename']}", status_code=307)
+
+
 @app.get("/media/{media_id}")
 def get_media(media_id: int):
     with get_connection() as conn:
@@ -352,6 +457,12 @@ def delete_media(media_id: int):
         row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Media not found.")
+        # Remove the cloud object before deleting its database reference.
+        if row["storage_backend"] == "b2":
+            try:
+                delete_b2_file(row["object_key"])
+            except Exception as exc:
+                raise HTTPException(502, f"Cloud deletion failed: {type(exc).__name__}")
         conn.execute("DELETE FROM media WHERE id = ?", (media_id,))
     (UPLOAD_DIR / row["stored_filename"]).unlink(missing_ok=True)
     return {"message": "Media deleted", "id": media_id}
