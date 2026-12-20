@@ -195,6 +195,39 @@ def storage_usage():
     }
 
 
+@app.post("/storage/migrate-to-b2")
+def migrate_local_media_to_b2():
+    """Upload existing local media to B2 and mark each successful record as cloud-backed."""
+    if STORAGE_BACKEND != "b2":
+        raise HTTPException(409, "Set STORAGE_BACKEND=b2 before migrating media.")
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT id, stored_filename, mime_type FROM media WHERE storage_backend != 'b2' OR object_key IS NULL"
+        ).fetchall()
+
+    migrated = 0
+    failed = []
+    for row in rows:
+        path = UPLOAD_DIR / row["stored_filename"]
+        if not path.is_file():
+            failed.append({"id": row["id"], "reason": "local_file_missing"})
+            continue
+        object_key = f"media/{row['stored_filename']}"
+        try:
+            upload_b2_file(path, object_key, row["mime_type"] or "application/octet-stream")
+            with get_connection() as conn:
+                conn.execute(
+                    "UPDATE media SET storage_backend = 'b2', object_key = ? WHERE id = ?",
+                    (object_key, row["id"]),
+                )
+            migrated += 1
+        except Exception as exc:
+            print(f"B2 migration failed for media {row['id']}: {exc!r}", flush=True)
+            failed.append({"id": row["id"], "reason": type(exc).__name__})
+
+    return {"migrated": migrated, "failed": failed, "remaining": len(rows) - migrated}
+
+
 @app.get("/health")
 def health():
     helper = ai()
