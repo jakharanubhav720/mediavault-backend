@@ -96,3 +96,10 @@ Restart the frontend development server after changing this variable.
 ## Deployment note
 
 The local model requires substantially more memory than a small free-tier web instance. Use a machine with sufficient RAM for this backend configuration.
+
+
+## Backblaze B2 cloud storage
+
+To store new uploads in Backblaze B2, set `STORAGE_BACKEND=b2` and configure `B2_ENDPOINT_URL`, `B2_KEY_ID`, `B2_APPLICATION_KEY`, `B2_REGION`, and `B2_BUCKET_NAME` in your private `.env` file. The endpoint must match the bucket region, and the application key must have list, read, write, and delete access to that bucket. Never commit `.env` or share its credentials.
+
+The backend keeps a local working copy for SigLIP 2 indexing and also uploads the original to B2. Media URLs are returned as short-lived signed B2 URLs. Existing local records remain local; new uploads follow the selected backend. `GET /storage/usage` includes B2 object count and total bytes when B2 is enabled.
