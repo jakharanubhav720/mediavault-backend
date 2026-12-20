@@ -208,7 +208,7 @@ def health():
 
 
 @app.post("/media", status_code=201)
-async async def upload_media(file: UploadFile = File(...)):
+async def upload_media(file: UploadFile = File(...)):
     original_name = Path(file.filename or "upload").name
     extension = Path(original_name).suffix.lower()
     if extension not in ALLOWED_EXTENSIONS:
