@@ -38,4 +38,8 @@ def init_db():
             conn.execute("ALTER TABLE media ADD COLUMN sha256 TEXT")
         if "phash" not in columns:
             conn.execute("ALTER TABLE media ADD COLUMN phash TEXT")
+        if "storage_backend" not in columns:
+            conn.execute("ALTER TABLE media ADD COLUMN storage_backend TEXT NOT NULL DEFAULT 'local'")
+        if "object_key" not in columns:
+            conn.execute("ALTER TABLE media ADD COLUMN object_key TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_media_sha256 ON media(sha256)")
