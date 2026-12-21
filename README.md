@@ -97,22 +97,9 @@ Restart the frontend development server after changing this variable.
 
 The local model requires substantially more memory than a small free-tier web instance. Use a machine with sufficient RAM for this backend configuration.
 
-## Backblaze B2 object storage
 
-MediaVault can store new image and video originals in a private Backblaze B2 bucket through its S3-compatible API. Existing local media rows remain readable; the additive SQLite migration marks those rows as local. SigLIP 2 embeddings, AI tags, and SHA-256/dHash fingerprints remain in SQLite.
+## Backblaze B2 cloud storage
 
-1. Create a **private** B2 bucket and an application key restricted to that bucket with read, write, and delete access.
-2. Copy the bucket's S3 endpoint and region from the Backblaze console.
-3. Install dependencies with `pip install -r requirements.txt`.
-4. Copy `.env.example` to `.env` and set:
-   - `STORAGE_BACKEND=b2`
-   - `B2_BUCKET_NAME`
-   - `B2_ENDPOINT_URL=https://s3.<region>.backblazeb2.com`
-   - `B2_REGION`
-   - `B2_KEY_ID`
-   - `B2_APPLICATION_KEY`
-5. Restart FastAPI. Check `GET /health`; `cloud_storage` should report `connected`.
+To store new uploads in Backblaze B2, set `STORAGE_BACKEND=b2` and configure `B2_ENDPOINT_URL`, `B2_KEY_ID`, `B2_APPLICATION_KEY`, `B2_REGION`, and `B2_BUCKET_NAME` in your private `.env` file. The endpoint must match the bucket region, and the application key must have list, read, write, and delete access to that bucket. Never commit `.env` or share its credentials.
 
-Keep `.env` private and never commit real B2 credentials. B2-backed files are served through short-lived pre-signed download URLs. Reindexing and duplicate scans temporarily download objects for local AI processing and remove those temporary copies afterward. The API currently enforces the existing `MAX_FILE_MB` upload limit.
-
-Set `STORAGE_BACKEND=local` to retain the original local-storage behavior.
+The backend keeps a local working copy for SigLIP 2 indexing and also uploads the original to B2. Media URLs are returned as short-lived signed B2 URLs. Existing local records remain local; new uploads follow the selected backend. `GET /storage/usage` includes B2 object count and total bytes when B2 is enabled.
