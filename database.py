@@ -42,4 +42,7 @@ def init_db():
             conn.execute("ALTER TABLE media ADD COLUMN storage_backend TEXT NOT NULL DEFAULT 'local'")
         if "object_key" not in columns:
             conn.execute("ALTER TABLE media ADD COLUMN object_key TEXT")
+        if "deleted_at" not in columns:
+            conn.execute("ALTER TABLE media ADD COLUMN deleted_at TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_media_deleted_at ON media(deleted_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_media_sha256 ON media(sha256)")
