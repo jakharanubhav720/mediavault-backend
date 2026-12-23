@@ -68,7 +68,7 @@ def public_item(row):
 
 def read_media_rows():
     with get_connection() as conn:
-        return conn.execute("SELECT * FROM media ORDER BY created_at DESC, id DESC").fetchall()
+        return conn.execute("SELECT * FROM media WHERE deleted_at IS NULL ORDER BY created_at DESC, id DESC").fetchall()
 
 
 def save_upload(file_path: Path, original_name: str, content_type: str, data: bytes, media_type: str, storage_backend: str = "local", object_key: Optional[str] = None):
@@ -292,7 +292,7 @@ def list_media(
     # Remove stale database entries whose uploaded files no longer exist.
     # This prevents broken image/video cards from returning after a refresh.
     with get_connection() as conn:
-        stale_rows = conn.execute("SELECT id, stored_filename, storage_backend FROM media").fetchall()
+        stale_rows = conn.execute("SELECT id, stored_filename, storage_backend FROM media WHERE deleted_at IS NULL").fetchall()
         stale_ids = [
             row["id"] for row in stale_rows
             if row["storage_backend"] != "b2" and not (UPLOAD_DIR / row["stored_filename"]).is_file()
@@ -301,9 +301,9 @@ def list_media(
             conn.executemany("DELETE FROM media WHERE id = ?", [(media_id,) for media_id in stale_ids])
 
         if media_type == "All":
-            rows = conn.execute("SELECT * FROM media ORDER BY created_at DESC, id DESC").fetchall()
+            rows = conn.execute("SELECT * FROM media WHERE deleted_at IS NULL ORDER BY created_at DESC, id DESC").fetchall()
         else:
-            rows = conn.execute("SELECT * FROM media WHERE media_type = ? ORDER BY created_at DESC, id DESC", (media_type,)).fetchall()
+            rows = conn.execute("SELECT * FROM media WHERE media_type = ? AND deleted_at IS NULL ORDER BY created_at DESC, id DESC", (media_type,)).fetchall()
     items = [public_item(row) for row in rows]
     if q:
         term = q.casefold()
@@ -419,22 +419,56 @@ def get_media(media_id: int):
 
 @app.delete("/media/{media_id}")
 def delete_media(media_id: int):
+    """Move media to the recycle bin without deleting its stored file."""
     with get_connection() as conn:
-        row = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+        row = conn.execute("SELECT id, deleted_at FROM media WHERE id = ?", (media_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Media not found.")
+        if row["deleted_at"] is None:
+            conn.execute("UPDATE media SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?", (media_id,))
+    return {"message": "Media moved to recycle bin", "id": media_id}
+
+
+@app.get("/trash")
+def list_trash(media_type: str = Query(default="All", pattern="^(All|Image|Video)$")):
+    """List deleted photos and videos, newest deletions first."""
+    with get_connection() as conn:
+        if media_type == "All":
+            rows = conn.execute("SELECT * FROM media WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC, id DESC").fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM media WHERE deleted_at IS NOT NULL AND media_type = ? ORDER BY deleted_at DESC, id DESC", (media_type,)).fetchall()
+    return {"count": len(rows), "items": [public_item(row) for row in rows]}
+
+
+@app.post("/trash/{media_id}/restore")
+def restore_media(media_id: int):
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM media WHERE id = ? AND deleted_at IS NOT NULL", (media_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Trashed media not found.")
+        conn.execute("UPDATE media SET deleted_at = NULL WHERE id = ?", (media_id,))
+        restored = conn.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+    return public_item(restored)
+
+
+@app.delete("/trash/{media_id}")
+def permanently_delete_media(media_id: int):
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM media WHERE id = ? AND deleted_at IS NOT NULL", (media_id,)).fetchone()
     if not row:
-        raise HTTPException(404, "Media not found.")
+        raise HTTPException(404, "Trashed media not found.")
 
     if row["storage_backend"] == "b2" and row["object_key"]:
         try:
             delete_b2_file(row["object_key"])
         except Exception as exc:
-            print(f"B2 delete failed for media {media_id}: {exc!r}", flush=True)
+            print(f"B2 permanent delete failed for media {media_id}: {exc!r}", flush=True)
             raise HTTPException(502, f"Backblaze delete failed: {type(exc).__name__}")
 
     with get_connection() as conn:
-        conn.execute("DELETE FROM media WHERE id = ?", (media_id,))
+        conn.execute("DELETE FROM media WHERE id = ? AND deleted_at IS NOT NULL", (media_id,))
     (UPLOAD_DIR / row["stored_filename"]).unlink(missing_ok=True)
-    return {"message": "Media deleted", "id": media_id}
+    return {"message": "Media permanently deleted", "id": media_id}
 
 
 @app.get("/search/ai")
